@@ -48,7 +48,7 @@ pwsh -NoProfile -File frontend/tests/run.ps1 -Mvp -Mobile
 
 浏览器检查覆盖桌面 1440×1000、390×844 触控模拟、明暗主题、主要表单可操作性和页面横向溢出；不等于真实 iPhone/Android 或所有浏览器兼容验收。原首条闭环的 360px、基础键盘及主题检查记录仍保留于[前端联调验收](前端联调验收.md)。
 
-维护 CLI 的集成测试另在临时虚构数据库上实际执行 backup → verify(manifest) → restore → migrate → verify(require-current)，并覆盖源文件不变、WAL 快照、拒绝覆盖、损坏与篡改。操作方法见[数据库备份与恢复](数据库备份与恢复.md)。CI 配置已加入 `.github/workflows/check.yml`，本地回归已经执行；当前未配置远程仓库，不能声称 GitHub Actions 已运行。
+维护 CLI 的集成测试另在临时虚构数据库上实际执行 backup → verify(manifest) → restore → migrate → verify(require-current)，并覆盖源文件不变、WAL 快照、拒绝覆盖、损坏与篡改。操作方法见[数据库备份与恢复](数据库备份与恢复.md)。CI 配置已加入 `.github/workflows/check.yml`，本地回归已经执行；后续已配置 GitHub 公开仓库，远程执行结果以该仓库的 Actions 记录为准，本节的本地记录不代替远程结果。
 
 ## 人工验收一：转正、异动、离职与账号
 
