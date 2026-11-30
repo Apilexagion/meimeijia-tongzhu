@@ -25,3 +25,10 @@ backups/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Python development
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/data/
