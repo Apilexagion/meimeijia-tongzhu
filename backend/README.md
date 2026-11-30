@@ -15,7 +15,9 @@ python -B backend/dev.py serve
 
 `setup` 创建仓库内 `backend/.venv` 并安装 `requirements.lock.txt`；无需激活虚拟环境，其余命令固定使用该环境和正式 `backend` 工作目录。`requirements.txt` 保留直接依赖的允许范围，锁文件用于本次 Windows/Python 3.11 可复现基线。已有环境也可重新执行 `setup` 对齐锁文件。
 
-`create-admin` 隐藏交互输入密码，不在命令行传密码；重复用户名不会重置已有账号。`serve` 默认只监听 `127.0.0.1:8000`，可加 `--port 8001`。本地 HTTP 子进程默认使用非 Secure Cookie；如果显式设置 `TONGZHU_COOKIE_SECURE=true`，脚本保留该配置。API 文档为 `/docs`，存活和就绪探针为 `/health/live`、`/health/ready`。
+`create-admin` 隐藏交互输入密码，不在命令行传密码；重复用户名不会重置已有账号。`serve` 默认只监听 `127.0.0.1:8000`，可加 `--port 8001`。本地 HTTP 子进程默认使用非 Secure Cookie；如果显式设置 `TONGZHU_COOKIE_SECURE=true`，脚本保留该配置。业务页面为 `http://127.0.0.1:8000/`，API 文档为 `/docs`，存活和就绪探针为 `/health/live`、`/health/ready`。
+
+业务前端在仓库 `frontend/`，由 FastAPI 提供根页面及 `/assets/` 静态模块，和 API 同源；无独立前端依赖安装或构建步骤。空开发库不会自动建立演示账号；操作流程见 [前端联调验收](../docs/前端联调验收.md)。
 
 脚本可通过绝对路径从其他目录调用，仍运行正式库代码。外层工作区的另一套 `backend` 保留，未合并、删除，也不作为开发入口。
 
@@ -38,16 +40,20 @@ python -B -m unittest discover -s tests -v
 ## 当前实现的接口（均以 /api/v1 为前缀）
 
 - 会话：POST /auth/sessions、GET /auth/me、DELETE /auth/session
-- 组织人事：GET/POST /departments、GET/POST /positions、POST /onboarding-requests、POST /onboarding-requests/{id}/decision、GET /employees、GET /me/employee
+- 组织人事：GET/POST /departments、GET/POST /positions、GET/POST /onboarding-requests、GET /onboarding-requests/{id}、POST /onboarding-requests/{id}/decision、GET /employees、GET /employees/{id}、GET /me/employee
 - 知识与学习：GET/POST /knowledge/spaces、GET/POST /knowledge/documents、GET/PATCH /knowledge/documents/{id}、POST /knowledge/documents/{id}/submit-review、POST /knowledge/documents/{id}/publish、GET /me/learning-assignments、POST /me/learning-assignments/{id}/acknowledgements、GET /employees/{id}/learning-records
 - 账号及审计：POST /admin/users、GET /admin/audit-events
 
-写请求需要 tz_session Cookie 及 X-CSRF-Token 请求头（值来自 tz_csrf Cookie）。首次使用时用种子管理员建立 HR、知识编辑/审核和员工账号。入职审批人须与申请人不同。员工档案与账号分离；入职学习待办绑定不可变的知识版本，更新发布产生新版本任务。阅读确认不等于能力认证。
+登录成功后的受保护写请求需要 tz_session、tz_csrf Cookie 及 X-CSRF-Token 请求头，服务端同时校验会话绑定的 CSRF 摘要。登录和 GET /auth/me 返回 `csrfToken`，前端 JS 副本只在模块内存中保存，不写入 localStorage 或 sessionStorage；浏览器自动携带 Cookie，其中会话 Cookie 为 HttpOnly，两者路径均限定在 /api/v1。刷新页面先查询 /auth/me 恢复身份和 CSRF；响应带 `Cache-Control: no-store`。
+
+知识列表同时支持 `space_id` / `spaceId` 参数，按当前用户返回可见文档和 `canEdit`、`canSubmit`、`canPublish`。编辑/审核角色默认可查看待发布内容；GET /knowledge/documents/{id}?published=true 固定读取最新已发布版本，员工学习页使用此入口。草稿保存不会改变员工正在阅读的已发布正文。
+
+首次使用时通过交互 CLI 创建管理员，再在页面建立 HR、知识编辑/审核和员工账号。入职审批人须与申请人不同。员工档案与账号分离；入职学习待办绑定不可变的知识版本，更新发布产生新版本任务，已完成确认保留，未完成旧任务标记为已被新版替代。阅读确认不等于能力认证。
 
 ## 当前验证范围
 
-现有测试涵盖首条业务闭环、CSRF/部分角色与部门范围、创建知识草稿的编辑角色与部门双重校验、拒绝创建无副作用、数据库路径解析以及路由/OpenAPI 唯一性。2026-11-30 修复了跨部门创建草稿绕过及重复提交审核路由。测试通过只代表这些后端原型行为，不代表业务前端完成或一期验收通过。
+2026-11-30 后端自动化回归扩展为 17 项，覆盖首条业务闭环、会话恢复与 CSRF、部分角色与部门范围、创建知识草稿的双重校验、入职列表/详情与员工读取、知识草稿和已发布版本分离、静态页面入口、数据库路径及路由唯一性。跨部门创建绕过及重复审核路由已修复。Chrome 桌面与手机模式的完整业务流程各 39 项检查通过，另完成 62 项布局、主题与键盘检查；范围及重放方法见 [前端联调验收](../docs/前端联调验收.md)。这些结果不代表一期产品验收通过。
 
 ## 当前限制
 
-原型阶段：尚未提供数据库迁移、正式文件/附件存储、完整限流、找回密码/邀请、可配置多节点审批、人事异动/离职、招聘、考勤、考试、AI、任务激励或生产部署方案。正式数据库和部署方案另行确认，当前未迁移技术栈或数据库。审批列表/详情、通用待办及浏览器 CSRF 接入留待下一步联调。
+原型阶段：尚未提供数据库迁移、正式文件/附件存储、全文搜索与树形目录、完整限流、找回密码/邀请、账号停用与关联会话撤销管理、可配置多节点审批、人事异动/离职、招聘、考勤、考试、AI、任务激励或生产部署方案。当前工作台仅聚合已有入职审批和学习任务，不是通用审批引擎。正式数据库和部署方案另行确认，当前未迁移技术栈或数据库。

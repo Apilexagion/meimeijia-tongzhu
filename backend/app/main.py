@@ -1,14 +1,18 @@
 from __future__ import annotations
 import hashlib,hmac,os,secrets
 from datetime import date,datetime,timedelta
+from pathlib import Path
 from typing import Generator
 from fastapi import Depends,FastAPI,HTTPException,Request,Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel,ConfigDict,Field
 from sqlalchemy import Boolean,Date,DateTime,ForeignKey,Integer,String,Text,UniqueConstraint,select
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import DeclarativeBase,Mapped,Session,mapped_column,sessionmaker
 from app.config import create_database_engine
 API='/api/v1';ROLES={'admin','hr','manager','knowledge_editor','knowledge_reviewer','employee'};HR={'admin','hr'}
+FRONTEND_DIRECTORY=Path(__file__).resolve().parents[2]/'frontend'
 def now():return datetime.utcnow()
 def uid():return secrets.token_hex(16)
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
@@ -81,6 +85,30 @@ def create_app(database_url=None,cookie_secure=None):
   if u.role not in HR:raise HTTPException(403,'需要人事管理权限')
   return u
  def employee_of(db,u):return db.get(Employee,u.employee_id) if u.employee_id else None
+ def person_name(db,user_id):
+  user=db.get(User,user_id) if user_id else None
+  employee=employee_of(db,user) if user else None
+  return employee.name if employee else user.username if user else None
+ def employee_view(db,employee):
+  department,position=db.get(Dept,employee.department_id),db.get(Position,employee.position_id)
+  account=db.scalar(select(User).where(User.employee_id==employee.id))
+  return {**emp_json(employee),'departmentName':department.name if department else None,'positionName':position.name if position else None,'username':account.username if account else None,'accountLinked':account is not None}
+ def hire_view(db,hire,actor):
+  department,position=db.get(Dept,hire.department_id),db.get(Position,hire.position_id)
+  submitted=db.scalar(select(Audit).where(Audit.kind=='onboarding',Audit.resource_id==hire.id,Audit.action=='onboarding.submitted').order_by(Audit.at).limit(1))
+  return {'id':hire.id,'employeeNumber':hire.number,'displayName':hire.name,'departmentId':hire.department_id,'departmentName':department.name if department else None,'positionId':hire.position_id,'positionName':position.name if position else None,'startDate':hire.start_date.isoformat(),'status':hire.status,'createdBy':hire.created_by,'createdByName':person_name(db,hire.created_by),'createdAt':submitted.at.isoformat()+'Z' if submitted else None,'decidedBy':hire.decided_by,'decidedByName':person_name(db,hire.decided_by),'decidedAt':hire.decided_at.isoformat()+'Z' if hire.decided_at else None,'comment':hire.comment,'employeeId':hire.employee_id,'canDecide':actor.role in HR and hire.status=='submitted' and hire.created_by!=actor.id}
+ def space_capabilities(user,employee,space):
+  visible=can_read(user,employee,space)
+  return {'canEdit':visible and user.role in space.editor_roles,'canPublish':visible and user.role in space.reviewer_roles}
+ def document_view(db,document,space,user,employee,include_content=False,published_only=False):
+  abilities=space_capabilities(user,employee,space)
+  manage=(abilities['canEdit'] or abilities['canPublish']) and not published_only
+  version=db.scalar(select(Version).where(Version.document_id==document.id,Version.number==document.version)) if document.version else None
+  if not manage and not version:return None
+  source=document if manage else version
+  result={'id':document.id,'spaceId':document.space_id,'title':source.title,'status':document.status if manage else 'published','version':document.version,'currentVersion':document.version,'contentVersion':document.version if not manage or document.status=='published' else None,'requiresAcknowledgement':source.required,'canEdit':abilities['canEdit'],'canPublish':abilities['canPublish'] and document.status=='in_review' and document.revision>document.published_revision,'canSubmit':abilities['canEdit'] and document.status=='draft' and document.revision>document.published_revision}
+  if include_content:result.update({'markdown':source.markdown,'versionId':version.id if version else None})
+  return result
  @app.get('/health/live')
  def live():return {'status':'ok'}
  @app.get('/health/ready')
@@ -89,10 +117,12 @@ def create_app(database_url=None,cookie_secure=None):
  def login(data:Login,res:Response,db:Session=Depends(dbdep)):
   u=db.scalar(select(User).where(User.username==data.username))
   if not u or not u.active or not verify_password(data.password,u.password_hash):raise HTTPException(401,'用户名或密码错误')
-  token,csrf=secrets.token_urlsafe(32),secrets.token_urlsafe(32);exp=now()+timedelta(hours=12);db.add(Sess(token=digest(token),user_id=u.id,csrf=digest(csrf),expires=exp));db.commit();res.set_cookie('tz_session',token,max_age=43200,httponly=True,secure=secure,samesite='strict',path=API);res.set_cookie('tz_csrf',csrf,max_age=43200,httponly=False,secure=secure,samesite='strict',path=API);return {'id':u.id,'username':u.username,'role':u.role,'employeeId':u.employee_id}
+  token,csrf=secrets.token_urlsafe(32),secrets.token_urlsafe(32);exp=now()+timedelta(hours=12);db.add(Sess(token=digest(token),user_id=u.id,csrf=digest(csrf),expires=exp));db.commit();res.set_cookie('tz_session',token,max_age=43200,httponly=True,secure=secure,samesite='strict',path=API);res.set_cookie('tz_csrf',csrf,max_age=43200,httponly=False,secure=secure,samesite='strict',path=API);res.headers['Cache-Control']='no-store';return {'id':u.id,'username':u.username,'role':u.role,'employeeId':u.employee_id,'csrfToken':csrf}
  @app.get(f'{API}/auth/me')
- def me(u:User=Depends(current),db:Session=Depends(dbdep)):
-  e=employee_of(db,u);return {'id':u.id,'username':u.username,'role':u.role,'employeeId':u.employee_id,'employee':emp_json(e) if e else None}
+ def me(req:Request,res:Response,u:User=Depends(current),db:Session=Depends(dbdep)):
+  session=db.get(Sess,digest(req.cookies.get('tz_session','')));csrf=req.cookies.get('tz_csrf','')
+  if not csrf or not session or not hmac.compare_digest(digest(csrf),session.csrf):raise HTTPException(403,'CSRF 校验失败，请重新登录')
+  e=employee_of(db,u);res.headers['Cache-Control']='no-store';return {'id':u.id,'username':u.username,'role':u.role,'employeeId':u.employee_id,'employee':emp_json(e) if e else None,'csrfToken':csrf}
  @app.delete(f'{API}/auth/session',status_code=204)
  def logout(req:Request,res:Response,u:User=Depends(current),db:Session=Depends(dbdep)):
   s=db.get(Sess,digest(req.cookies.get('tz_session','')))
@@ -135,6 +165,19 @@ def create_app(database_url=None,cookie_secure=None):
   if data.start_date>date.today():raise HTTPException(422,'当前版本不支持未来生效日期；请在生效日再提交')
   if db.scalar(select(Employee).where(Employee.number==data.employee_number)):raise HTTPException(409,'工号已存在')
   x=Hire(number=data.employee_number,name=data.display_name,department_id=d.id,position_id=p.id,start_date=data.start_date,created_by=actor.id);db.add(x);db.flush();audit(db,actor,'onboarding.submitted','onboarding',x.id);db.commit();return {'id':x.id,'status':x.status}
+ @app.get(f'{API}/onboarding-requests')
+ def hires(status:str|None=None,actor:User=Depends(hr),db:Session=Depends(dbdep)):
+  if status is not None and status not in {'submitted','approved','rejected'}:raise HTTPException(422,'不支持的申请状态')
+  query=select(Hire)
+  if status:query=query.where(Hire.status==status)
+  items=[hire_view(db,hire,actor) for hire in db.scalars(query).all()]
+  items.sort(key=lambda item:(item['createdAt'] or '',item['id']),reverse=True)
+  return {'items':items}
+ @app.get(f'{API}/onboarding-requests/{{request_id}}')
+ def get_hire(request_id:str,actor:User=Depends(hr),db:Session=Depends(dbdep)):
+  hire=db.get(Hire,request_id)
+  if not hire:raise HTTPException(404,'入职申请不存在')
+  return hire_view(db,hire,actor)
  @app.post(f'{API}/onboarding-requests/{{request_id}}/decision')
  def decide(request_id:str,data:Decision,actor:User=Depends(hr),db:Session=Depends(dbdep)):
   x=db.get(Hire,request_id)
@@ -150,12 +193,17 @@ def create_app(database_url=None,cookie_secure=None):
    for s in db.scalars(select(Space)).all():
     if 'employee' not in s.read_roles:continue
     if s.department_ids and d.id not in s.department_ids:continue
-    for doc in db.scalars(select(Doc).where(Doc.space_id==s.id,Doc.status=='published',Doc.required.is_(True))).all():
+    for doc in db.scalars(select(Doc).where(Doc.space_id==s.id,Doc.version>0)).all():
      v=db.scalar(select(Version).where(Version.document_id==doc.id,Version.number==doc.version))
-     if v:db.add(Assignment(employee_id=e.id,document_id=doc.id,version_id=v.id))
+     if v and v.required:db.add(Assignment(employee_id=e.id,document_id=doc.id,version_id=v.id))
   x.status='approved' if data.action=='approve' else 'rejected';x.decided_by=actor.id;x.comment=data.comment;x.decided_at=now();audit(db,actor,'onboarding.'+x.status,'onboarding',x.id,{'employeeId':x.employee_id});db.commit();return {'id':x.id,'status':x.status,'employeeId':x.employee_id}
  @app.get(f'{API}/employees')
- def employees(actor:User=Depends(hr),db:Session=Depends(dbdep)):return {'items':[emp_json(e) for e in db.scalars(select(Employee).order_by(Employee.number)).all()]}
+ def employees(actor:User=Depends(hr),db:Session=Depends(dbdep)):return {'items':[employee_view(db,e) for e in db.scalars(select(Employee).order_by(Employee.number)).all()]}
+ @app.get(f'{API}/employees/{{employee_id}}')
+ def employee_detail(employee_id:str,u:User=Depends(current),db:Session=Depends(dbdep)):
+  employee=db.get(Employee,employee_id)
+  if not employee or (u.role not in HR and u.employee_id!=employee.id):raise HTTPException(404,'员工不存在')
+  return employee_view(db,employee)
  @app.get(f'{API}/me/employee')
  def my_employee(u:User=Depends(current),db:Session=Depends(dbdep)):
   e=employee_of(db,u)
@@ -172,7 +220,7 @@ def create_app(database_url=None,cookie_secure=None):
   return {'id':s.id,'name':s.name}
  @app.get(f'{API}/knowledge/spaces')
  def spaces(u:User=Depends(current),db:Session=Depends(dbdep)):
-  e=employee_of(db,u);return {'items':[{'id':s.id,'name':s.name,'description':s.description} for s in db.scalars(select(Space)).all() if can_read(u,e,s)]}
+  e=employee_of(db,u);return {'items':[{'id':s.id,'name':s.name,'description':s.description,'departmentIds':s.department_ids,'readRoles':s.read_roles,'editorRoles':s.editor_roles,'reviewerRoles':s.reviewer_roles,**space_capabilities(u,e,s)} for s in db.scalars(select(Space).order_by(Space.name)).all() if can_read(u,e,s)]}
  @app.post(f'{API}/knowledge/documents',status_code=201)
  def add_doc(data:DocIn,actor:User=Depends(current),db:Session=Depends(dbdep)):
   s=db.get(Space,data.space_id)
@@ -209,21 +257,23 @@ def create_app(database_url=None,cookie_secure=None):
   if d.revision<=d.published_revision:raise HTTPException(409,'文档没有待审核的修改')
   d.status='in_review';audit(db,actor,'document.submitted_for_review','document',d.id,{'revision':d.revision});db.commit();return {'id':d.id,'status':d.status}
  @app.get(f'{API}/knowledge/documents')
- def docs(space_id:str,u:User=Depends(current),db:Session=Depends(dbdep)):
+ def docs(space_id:str|None=None,spaceId:str|None=None,u:User=Depends(current),db:Session=Depends(dbdep)):
+  if not (space_id or spaceId) or (space_id and spaceId and space_id!=spaceId):raise HTTPException(422,'请提供一致的知识空间 ID')
+  space_id=space_id or spaceId
   s,e=db.get(Space,space_id),employee_of(db,u)
   if not s or not can_read(u,e,s):raise HTTPException(404,'知识空间不可见')
-  return {'items':[{'id':d.id,'title':d.title,'version':d.version,'requiresAcknowledgement':d.required} for d in db.scalars(select(Doc).where(Doc.space_id==s.id,Doc.version>0)).all()]}
+  items=[item for d in db.scalars(select(Doc).where(Doc.space_id==s.id)).all() if (item:=document_view(db,d,s,u,e)) is not None]
+  items.sort(key=lambda item:item['title'])
+  return {'items':items}
  @app.get(f'{API}/knowledge/documents/{{document_id}}')
- def get_doc(document_id:str,u:User=Depends(current),db:Session=Depends(dbdep)):
+ def get_doc(document_id:str,published:bool=False,u:User=Depends(current),db:Session=Depends(dbdep)):
   d=db.get(Doc,document_id)
   if not d:raise HTTPException(404,'文档不可见')
   s,e=db.get(Space,d.space_id),employee_of(db,u)
   if not s or not can_read(u,e,s):raise HTTPException(404,'文档不可见')
-  if d.status!='published' and (u.role in s.editor_roles or u.role in s.reviewer_roles) and can_read(u,e,s):return {'id':d.id,'title':d.title,'status':d.status,'markdown':d.markdown,'currentVersion':d.version}
-  if d.status!='published' and d.version==0:raise HTTPException(404,'文档不可见')
-  v=db.scalar(select(Version).where(Version.document_id==d.id,Version.number==d.version))
-  if not v:raise HTTPException(500,'发布版本记录缺失')
-  return {'id':d.id,'title':v.title,'status':d.status,'markdown':v.markdown,'currentVersion':v.number,'versionId':v.id}
+  result=document_view(db,d,s,u,e,include_content=True,published_only=published)
+  if result is None:raise HTTPException(404,'文档不可见')
+  return result
  @app.get(f'{API}/me/learning-assignments')
  def assignments(u:User=Depends(current),db:Session=Depends(dbdep)):
   e=employee_of(db,u)
@@ -246,9 +296,16 @@ def create_app(database_url=None,cookie_secure=None):
  def records(employee_id:str,u:User=Depends(current),db:Session=Depends(dbdep)):
   e=db.get(Employee,employee_id)
   if not e or (u.role not in HR and u.employee_id!=e.id):raise HTTPException(404,'员工不存在')
-  rows=db.execute(select(Ack,Version).join(Version,Ack.version_id==Version.id).where(Ack.employee_id==e.id)).all();return {'items':[{'documentId':a.document_id,'versionId':a.version_id,'version':v.number,'acknowledgedAt':a.at.isoformat()+'Z'} for a,v in rows]}
+  rows=db.execute(select(Ack,Version).join(Version,Ack.version_id==Version.id).where(Ack.employee_id==e.id)).all();return {'items':[{'documentId':a.document_id,'title':v.title,'versionId':a.version_id,'version':v.number,'acknowledgedAt':a.at.isoformat()+'Z'} for a,v in rows]}
  @app.get(f'{API}/admin/audit-events')
  def audit_events(actor:User=Depends(hr),db:Session=Depends(dbdep)):
   rows=db.scalars(select(Audit).order_by(Audit.at.desc()).limit(200)).all();return {'items':[{'id':a.id,'actorId':a.actor_id,'action':a.action,'resourceType':a.kind,'resourceId':a.resource_id,'details':a.details,'createdAt':a.at.isoformat()+'Z'} for a in rows]}
+ frontend_directory=FRONTEND_DIRECTORY
+ @app.get('/',include_in_schema=False)
+ def frontend_index():
+  index=frontend_directory/'index.html'
+  if not index.is_file():raise HTTPException(404,'业务前端尚未安装')
+  return FileResponse(index,headers={'Cache-Control':'no-cache'})
+ if (frontend_directory/'assets').is_dir():app.mount('/assets',StaticFiles(directory=frontend_directory/'assets'),name='frontend-assets')
  return app
 app=create_app()
