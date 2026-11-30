@@ -1,16 +1,10 @@
-import argparse, getpass, os
-from pathlib import Path
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
-from app.main import Base, User, hash_password
+import argparse, getpass
+from sqlalchemy import select
+from app.main import app, User, hash_password
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument('command', choices=['create-admin']); p.add_argument('username'); a=p.parse_args()
-    url=os.getenv('TONGZHU_DATABASE_URL','sqlite:///./data/tongzhu-dev.sqlite')
-    if url.startswith('sqlite:///') and url != 'sqlite:///:memory:': Path(url[10:]).parent.mkdir(parents=True,exist_ok=True)
-    e=create_engine(url,connect_args={'check_same_thread':False} if url.startswith('sqlite') else {})
-    Base.metadata.create_all(e)
-    with Session(e) as db:
+    with app.state.session_factory() as db:
         if db.scalar(select(User).where(User.username==a.username)): raise SystemExit('该用户名已存在')
         pw=getpass.getpass('设置管理员密码（至少 12 位）：')
         if len(pw)<12: raise SystemExit('密码至少需要 12 位')

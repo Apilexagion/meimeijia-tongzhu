@@ -1,8 +1,8 @@
 import unittest
 from datetime import date
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
-from app.main import User,Employee,hash_password,create_app
+from sqlalchemy import func,select
+from app.main import Audit,Doc,User,Employee,hash_password,create_app
 
 class FlowTest(unittest.TestCase):
  def setUp(self):
@@ -74,6 +74,47 @@ class FlowTest(unittest.TestCase):
   self.assertEqual(self.client.patch(f'/api/v1/knowledge/documents/{doc}',json={'markdown':'# 越权'},headers={'X-CSRF-Token':self.csrf}).status_code,404)
   self.assertEqual(self.post(f'/knowledge/documents/{doc}/submit-review').status_code,404)
   self.assertEqual(self.post(f'/knowledge/documents/{doc}/publish').status_code,404)
+ def test_document_creation_requires_editor_role_and_department_scope(self):
+  design=self.post('/departments',{'name':'设计部'}).json()['id']
+  other=self.post('/departments',{'name':'工程部'}).json()['id']
+  design_pos=self.post('/positions',{'name':'设计师','departmentId':design}).json()['id']
+  other_pos=self.post('/positions',{'name':'项目经理','departmentId':other}).json()['id']
+  space=self.post('/knowledge/spaces',{'name':'设计规范','departmentIds':[design]}).json()['id']
+  password='long-editor-password'
+  with self.app.state.session_factory() as db:
+   for number,username,role,department,position in [
+    ('DES-001','scopededitor','knowledge_editor',design,design_pos),
+    ('ENG-001','outsideeditor','knowledge_editor',other,other_pos),
+    ('DES-002','scopedreader','employee',design,design_pos),
+   ]:
+    employee=Employee(number=number,name=username,department_id=department,position_id=position,start_date=date.today())
+    db.add(employee);db.flush()
+    db.add(User(username=username,password_hash=hash_password(password),role=role,employee_id=employee.id))
+   db.add(User(username='unlinkededitor',password_hash=hash_password(password),role='knowledge_editor'))
+   db.commit()
+  def counts():
+   with self.app.state.session_factory() as db:
+    return db.scalar(select(func.count()).select_from(Doc)),db.scalar(select(func.count()).select_from(Audit))
+  for username in ['outsideeditor','scopedreader','unlinkededitor']:
+   with self.subTest(username=username):
+    self.client.cookies.clear();self.login(username,password)
+    before=counts()
+    rejected=self.post('/knowledge/documents',{'spaceId':space,'title':'不可创建','markdown':'# 草稿'})
+    self.assertEqual(rejected.status_code,404,rejected.text)
+    self.assertEqual(counts(),before,'拒绝请求不得创建文档或成功审计记录')
+  self.client.cookies.clear();self.login('scopededitor',password)
+  before=counts()
+  created=self.post('/knowledge/documents',{'spaceId':space,'title':'设计流程','markdown':'# 草稿'})
+  self.assertEqual(created.status_code,201,created.text)
+  self.assertEqual(created.json()['status'],'draft')
+  self.assertEqual(counts(),(before[0]+1,before[1]+1))
+  with self.app.state.session_factory() as db:
+   document=db.get(Doc,created.json()['id'])
+   editor=db.scalar(select(User).where(User.username=='scopededitor'))
+   self.assertEqual((document.space_id,document.owner),(space,editor.id))
+   event=db.scalar(select(Audit).where(Audit.action=='document.created',Audit.resource_id==document.id))
+   self.assertIsNotNone(event)
+   self.assertEqual((event.actor_id,event.kind),(editor.id,'document'))
  def tearDown(self):self.client.close();self.app.state.engine.dispose()
 
 if __name__=='__main__':unittest.main()

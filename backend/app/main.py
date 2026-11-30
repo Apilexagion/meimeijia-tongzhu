@@ -1,14 +1,13 @@
 from __future__ import annotations
 import hashlib,hmac,os,secrets
 from datetime import date,datetime,timedelta
-from pathlib import Path
 from typing import Generator
 from fastapi import Depends,FastAPI,HTTPException,Request,Response
 from pydantic import BaseModel,ConfigDict,Field
-from sqlalchemy import Boolean,Date,DateTime,ForeignKey,Integer,String,Text,UniqueConstraint,create_engine,select
+from sqlalchemy import Boolean,Date,DateTime,ForeignKey,Integer,String,Text,UniqueConstraint,select
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import DeclarativeBase,Mapped,Session,mapped_column,sessionmaker
-from sqlalchemy.pool import StaticPool
+from app.config import create_database_engine
 API='/api/v1';ROLES={'admin','hr','manager','knowledge_editor','knowledge_reviewer','employee'};HR={'admin','hr'}
 def now():return datetime.utcnow()
 def uid():return secrets.token_hex(16)
@@ -61,9 +60,7 @@ def emp_json(e):return {'id':e.id,'employeeNumber':e.number,'displayName':e.name
 def audit(db,u,action,kind,rid,details=None):db.add(Audit(actor_id=u.id if u else None,action=action,kind=kind,resource_id=rid,details=details or {}))
 def can_read(u,e,s):return u.role in set(s.read_roles+s.editor_roles+s.reviewer_roles) and (not s.department_ids or u.role=='admin' or bool(e and e.department_id in s.department_ids))
 def create_app(database_url=None,cookie_secure=None):
- url=database_url or os.getenv('TONGZHU_DATABASE_URL','sqlite:///./data/tongzhu-dev.sqlite')
- if url.startswith('sqlite:///') and url!='sqlite:///:memory:':Path(url[10:]).parent.mkdir(parents=True,exist_ok=True)
- kw={'poolclass':StaticPool} if url=='sqlite:///:memory:' else {};engine=create_engine(url,connect_args={'check_same_thread':False} if url.startswith('sqlite') else {},**kw);factory=sessionmaker(engine,expire_on_commit=False,class_=Session);Base.metadata.create_all(engine)
+ engine=create_database_engine(database_url);factory=sessionmaker(engine,expire_on_commit=False,class_=Session);Base.metadata.create_all(engine)
  secure=cookie_secure if cookie_secure is not None else os.getenv('TONGZHU_COOKIE_SECURE','true').lower()=='true';app=FastAPI(title='美美佳·同筑 API',version='0.1.0');app.state.session_factory=factory;app.state.engine=engine
  def dbdep()->Generator[Session,None,None]:
   db=factory()
@@ -179,7 +176,7 @@ def create_app(database_url=None,cookie_secure=None):
  @app.post(f'{API}/knowledge/documents',status_code=201)
  def add_doc(data:DocIn,actor:User=Depends(current),db:Session=Depends(dbdep)):
   s=db.get(Space,data.space_id)
-  if not s or actor.role not in s.editor_roles:raise HTTPException(404,'知识空间不存在或不可编辑')
+  if not s or actor.role not in s.editor_roles or not can_read(actor,employee_of(db,actor),s):raise HTTPException(404,'知识空间不存在或不可编辑')
   d=Doc(space_id=s.id,title=data.title,markdown=data.markdown,required=data.requires_acknowledgement,owner=actor.id);db.add(d);db.flush();audit(db,actor,'document.created','document',d.id);db.commit();return {'id':d.id,'status':d.status,'version':d.version}
  @app.patch(f'{API}/knowledge/documents/{{document_id}}')
  def edit_doc(document_id:str,data:DocPatch,actor:User=Depends(current),db:Session=Depends(dbdep)):
@@ -205,12 +202,6 @@ def create_app(database_url=None,cookie_secure=None):
    if s.department_ids:q=q.where(Employee.department_id.in_(s.department_ids))
    for e in db.scalars(q).all():db.add(Assignment(employee_id=e.id,document_id=d.id,version_id=v.id))
   audit(db,actor,'document.published','document',d.id,{'version':v.number});db.commit();return {'id':d.id,'status':d.status,'version':v.number,'versionId':v.id}
- @app.post(f'{API}/knowledge/documents/{{document_id}}/submit-review')
- def submit_review(document_id:str,actor:User=Depends(current),db:Session=Depends(dbdep)):
-  d=db.get(Doc,document_id);s=db.get(Space,d.space_id) if d else None
-  if not d or not s or actor.role not in s.editor_roles or not can_read(actor,employee_of(db,actor),s):raise HTTPException(404,'文档不存在或不可编辑')
-  if d.revision<=d.published_revision:raise HTTPException(409,'文档没有待审核的修改')
-  d.status='in_review';audit(db,actor,'document.submitted_for_review','document',d.id,{'revision':d.revision});db.commit();return {'id':d.id,'status':d.status}
  @app.post(f'{API}/knowledge/documents/{{document_id}}/submit-review')
  def submit_review(document_id:str,actor:User=Depends(current),db:Session=Depends(dbdep)):
   d=db.get(Doc,document_id);s=db.get(Space,d.space_id) if d else None

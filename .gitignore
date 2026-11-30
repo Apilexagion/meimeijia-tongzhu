@@ -18,6 +18,11 @@ uploads/
 storage/
 backups/
 *.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
 
 # Editor / OS files
 .vscode/
