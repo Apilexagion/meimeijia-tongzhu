@@ -1,6 +1,6 @@
 export const e = value => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 export const roles = { admin: '管理员', hr: '人事专员', manager: '部门负责人', knowledge_editor: '知识编辑', knowledge_reviewer: '知识审核', employee: '员工' };
-const states = { submitted: ['待审批', 'warning'], approved: ['已通过', 'success'], rejected: ['已驳回', 'danger'], draft: ['草稿', 'neutral'], in_review: ['待审核', 'warning'], published: ['已发布', 'success'], pending: ['待阅读', 'warning'], completed: ['已确认', 'success'], superseded: ['已被新版替代', 'neutral'], active: ['在职', 'success'] };
+const states = { submitted: ['待审批', 'warning'], approved: ['已通过', 'success'], rejected: ['已驳回', 'danger'], scheduled: ['待生效', 'info'], applied: ['已生效', 'success'], failed: ['生效失败', 'danger'], draft: ['草稿', 'neutral'], in_review: ['待审核', 'warning'], published: ['已发布', 'success'], pending: ['待阅读', 'warning'], completed: ['已确认', 'success'], superseded: ['已被新版替代', 'neutral'], cancelled: ['已取消', 'neutral'], active: ['在职', 'success'], departed: ['已离职', 'neutral'] };
 export function badge(state, label) { const s = states[state] || [state, 'neutral']; return `<span class="badge ${s[1]}">${e(label || s[0])}</span>`; }
 export function link(href, label, cls = 'btn') { return `<a class="${cls}" href="#${e(href)}">${e(label)}</a>`; }
 export function button(action, label, cls = 'btn', extra = '') { return `<button type="button" class="${cls}" data-action="${action}" ${extra}>${e(label)}</button>`; }

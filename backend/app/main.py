@@ -1,20 +1,21 @@
 from __future__ import annotations
 import hashlib,hmac,os,secrets
-from datetime import date,datetime,timedelta
+from datetime import date,datetime,timedelta,timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Generator
 from fastapi import Depends,FastAPI,HTTPException,Request,Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel,ConfigDict,Field
-from sqlalchemy import Boolean,Date,DateTime,ForeignKey,Integer,String,Text,UniqueConstraint,select
-from sqlalchemy.dialects.sqlite import JSON
-from sqlalchemy.orm import DeclarativeBase,Mapped,Session,mapped_column,sessionmaker
+from sqlalchemy import select,update
+from sqlalchemy.orm import Session,sessionmaker
 from app.config import create_database_engine
+from app.models import Base,User,Sess,Dept,Position,Employee,Hire,Space,Doc,Version,Assignment,Ack,Audit,now,uid
+from app import knowledge_extra,operations,lifecycle
+from app.schema import initialize_schema
 API='/api/v1';ROLES={'admin','hr','manager','knowledge_editor','knowledge_reviewer','employee'};HR={'admin','hr'}
 FRONTEND_DIRECTORY=Path(__file__).resolve().parents[2]/'frontend'
-def now():return datetime.utcnow()
-def uid():return secrets.token_hex(16)
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 def hash_password(p):
  salt=secrets.token_bytes(16);return 'scrypt$%s$%s'%(salt.hex(),hashlib.scrypt(p.encode(),salt=salt,n=2**14,r=8,p=1).hex())
@@ -34,37 +35,17 @@ class Decision(In):action:str;comment:str|None=Field(default=None,max_length=500
 class SpaceIn(In):
  name:str=Field(min_length=1,max_length=120);description:str='';read_roles:list[str]=Field(default_factory=lambda:list(ROLES));department_ids:list[str]=Field(default_factory=list);editor_roles:list[str]=Field(default_factory=lambda:['admin','knowledge_editor']);reviewer_roles:list[str]=Field(default_factory=lambda:['admin','knowledge_reviewer'])
 class DocIn(In):space_id:str;title:str=Field(min_length=1,max_length=200);markdown:str=Field(min_length=1,max_length=500000);requires_acknowledgement:bool=False
-class DocPatch(In):title:str|None=None;markdown:str|None=None;requires_acknowledgement:bool|None=None
-class Base(DeclarativeBase):pass
-class User(Base):
- __tablename__='users';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);username:Mapped[str]=mapped_column(String(80),unique=True);password_hash:Mapped[str]=mapped_column(String(256));role:Mapped[str]=mapped_column(String(32));employee_id:Mapped[str|None]=mapped_column(ForeignKey('employees.id'),unique=True,nullable=True);active:Mapped[bool]=mapped_column(Boolean,default=True)
-class Sess(Base):
- __tablename__='sessions';token:Mapped[str]=mapped_column(String(64),primary_key=True);user_id:Mapped[str]=mapped_column(ForeignKey('users.id'));csrf:Mapped[str]=mapped_column(String(64));expires:Mapped[datetime]=mapped_column(DateTime)
-class Dept(Base):
- __tablename__='departments';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);name:Mapped[str]=mapped_column(String(100),unique=True);active:Mapped[bool]=mapped_column(Boolean,default=True)
-class Position(Base):
- __tablename__='positions';__table_args__=(UniqueConstraint('department_id','name'),);id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);name:Mapped[str]=mapped_column(String(100));department_id:Mapped[str]=mapped_column(ForeignKey('departments.id'));active:Mapped[bool]=mapped_column(Boolean,default=True)
-class Employee(Base):
- __tablename__='employees';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);number:Mapped[str]=mapped_column(String(40),unique=True);name:Mapped[str]=mapped_column(String(100));department_id:Mapped[str]=mapped_column(ForeignKey('departments.id'));position_id:Mapped[str]=mapped_column(ForeignKey('positions.id'));status:Mapped[str]=mapped_column(String(20),default='active');start_date:Mapped[date]=mapped_column(Date)
-class Hire(Base):
- __tablename__='onboarding';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);number:Mapped[str]=mapped_column(String(40));name:Mapped[str]=mapped_column(String(100));department_id:Mapped[str]=mapped_column(ForeignKey('departments.id'));position_id:Mapped[str]=mapped_column(ForeignKey('positions.id'));start_date:Mapped[date]=mapped_column(Date);status:Mapped[str]=mapped_column(String(20),default='submitted');created_by:Mapped[str]=mapped_column(ForeignKey('users.id'));decided_by:Mapped[str|None]=mapped_column(String(32),nullable=True);employee_id:Mapped[str|None]=mapped_column(ForeignKey('employees.id'),nullable=True);comment:Mapped[str|None]=mapped_column(String(500),nullable=True);decided_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
-class Space(Base):
- __tablename__='spaces';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);name:Mapped[str]=mapped_column(String(120),unique=True);description:Mapped[str]=mapped_column(String(500),default='');read_roles:Mapped[list]=mapped_column(JSON,default=list);editor_roles:Mapped[list]=mapped_column(JSON,default=list);reviewer_roles:Mapped[list]=mapped_column(JSON,default=list);department_ids:Mapped[list]=mapped_column(JSON,default=list)
-class Doc(Base):
- __tablename__='documents';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);space_id:Mapped[str]=mapped_column(ForeignKey('spaces.id'));title:Mapped[str]=mapped_column(String(200));markdown:Mapped[str]=mapped_column(Text);required:Mapped[bool]=mapped_column(Boolean,default=False);status:Mapped[str]=mapped_column(String(20),default='draft');version:Mapped[int]=mapped_column(Integer,default=0);revision:Mapped[int]=mapped_column(Integer,default=1);published_revision:Mapped[int]=mapped_column(Integer,default=0);owner:Mapped[str]=mapped_column(ForeignKey('users.id'))
-class Version(Base):
- __tablename__='versions';__table_args__=(UniqueConstraint('document_id','number'),);id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);document_id:Mapped[str]=mapped_column(ForeignKey('documents.id'));number:Mapped[int]=mapped_column(Integer);title:Mapped[str]=mapped_column(String(200));markdown:Mapped[str]=mapped_column(Text);required:Mapped[bool]=mapped_column(Boolean);published_by:Mapped[str]=mapped_column(ForeignKey('users.id'));published_at:Mapped[datetime]=mapped_column(DateTime,default=now)
-class Assignment(Base):
- __tablename__='assignments';__table_args__=(UniqueConstraint('employee_id','document_id','version_id'),);id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);employee_id:Mapped[str]=mapped_column(ForeignKey('employees.id'));document_id:Mapped[str]=mapped_column(ForeignKey('documents.id'));version_id:Mapped[str]=mapped_column(ForeignKey('versions.id'));status:Mapped[str]=mapped_column(String(20),default='pending');completed_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
-class Ack(Base):
- __tablename__='acknowledgements';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);assignment_id:Mapped[str]=mapped_column(ForeignKey('assignments.id'),unique=True);employee_id:Mapped[str]=mapped_column(ForeignKey('employees.id'));document_id:Mapped[str]=mapped_column(ForeignKey('documents.id'));version_id:Mapped[str]=mapped_column(ForeignKey('versions.id'));at:Mapped[datetime]=mapped_column(DateTime,default=now)
-class Audit(Base):
- __tablename__='audit';id:Mapped[str]=mapped_column(String(32),primary_key=True,default=uid);actor_id:Mapped[str|None]=mapped_column(String(32),nullable=True);action:Mapped[str]=mapped_column(String(80));kind:Mapped[str]=mapped_column(String(50));resource_id:Mapped[str]=mapped_column(String(64));details:Mapped[dict]=mapped_column(JSON,default=dict);at:Mapped[datetime]=mapped_column(DateTime,default=now)
+class DocPatch(In):
+ title:str|None=Field(default=None,min_length=1,max_length=200)
+ markdown:str|None=Field(default=None,min_length=1,max_length=500000)
+ requires_acknowledgement:bool|None=None
+ expected_revision:int|None=Field(default=None,ge=1)
+
 def emp_json(e):return {'id':e.id,'employeeNumber':e.number,'displayName':e.name,'departmentId':e.department_id,'positionId':e.position_id,'employmentStatus':e.status,'startDate':e.start_date.isoformat()}
 def audit(db,u,action,kind,rid,details=None):db.add(Audit(actor_id=u.id if u else None,action=action,kind=kind,resource_id=rid,details=details or {}))
-def can_read(u,e,s):return u.role in set(s.read_roles+s.editor_roles+s.reviewer_roles) and (not s.department_ids or u.role=='admin' or bool(e and e.department_id in s.department_ids))
+def can_read(u,e,s):return (not e or e.status=='active') and u.role in set(s.read_roles+s.editor_roles+s.reviewer_roles) and (not s.department_ids or u.role=='admin' or bool(e and e.department_id in s.department_ids))
 def create_app(database_url=None,cookie_secure=None):
- engine=create_database_engine(database_url);factory=sessionmaker(engine,expire_on_commit=False,class_=Session);Base.metadata.create_all(engine)
+ engine=create_database_engine(database_url);factory=sessionmaker(engine,expire_on_commit=False,class_=Session);initialize_schema(engine,Base.metadata)
  secure=cookie_secure if cookie_secure is not None else os.getenv('TONGZHU_COOKIE_SECURE','true').lower()=='true';app=FastAPI(title='美美佳·同筑 API',version='0.1.0');app.state.session_factory=factory;app.state.engine=engine
  def dbdep()->Generator[Session,None,None]:
   db=factory()
@@ -77,6 +58,9 @@ def create_app(database_url=None,cookie_secure=None):
   if not s or s.expires<=now():raise HTTPException(401,'会话无效或已过期')
   u=db.get(User,s.user_id)
   if not u or not u.active:raise HTTPException(401,'账号已停用')
+  if u.employee_id:
+   linked=db.get(Employee,u.employee_id)
+   if not linked or linked.status!='active':raise HTTPException(401,'员工已离职或档案不可用')
   if req.method not in {'GET','HEAD','OPTIONS'}:
    c=req.cookies.get('tz_csrf','');h=req.headers.get('x-csrf-token','')
    if not c or not h or not hmac.compare_digest(c,h) or not hmac.compare_digest(digest(c),s.csrf):raise HTTPException(403,'CSRF 校验失败')
@@ -101,6 +85,7 @@ def create_app(database_url=None,cookie_secure=None):
   visible=can_read(user,employee,space)
   return {'canEdit':visible and user.role in space.editor_roles,'canPublish':visible and user.role in space.reviewer_roles}
  def document_view(db,document,space,user,employee,include_content=False,published_only=False):
+  if not knowledge_extra.document_allowed(db,document,user,employee,space):return None
   abilities=space_capabilities(user,employee,space)
   manage=(abilities['canEdit'] or abilities['canPublish']) and not published_only
   version=db.scalar(select(Version).where(Version.document_id==document.id,Version.number==document.version)) if document.version else None
@@ -108,7 +93,7 @@ def create_app(database_url=None,cookie_secure=None):
   source=document if manage else version
   result={'id':document.id,'spaceId':document.space_id,'title':source.title,'status':document.status if manage else 'published','version':document.version,'currentVersion':document.version,'contentVersion':document.version if not manage or document.status=='published' else None,'requiresAcknowledgement':source.required,'canEdit':abilities['canEdit'],'canPublish':abilities['canPublish'] and document.status=='in_review' and document.revision>document.published_revision,'canSubmit':abilities['canEdit'] and document.status=='draft' and document.revision>document.published_revision}
   if include_content:result.update({'markdown':source.markdown,'versionId':version.id if version else None})
-  return result
+  return knowledge_extra.enrich_document(db,document,result)
  @app.get('/health/live')
  def live():return {'status':'ok'}
  @app.get('/health/ready')
@@ -117,6 +102,9 @@ def create_app(database_url=None,cookie_secure=None):
  def login(data:Login,res:Response,db:Session=Depends(dbdep)):
   u=db.scalar(select(User).where(User.username==data.username))
   if not u or not u.active or not verify_password(data.password,u.password_hash):raise HTTPException(401,'用户名或密码错误')
+  if u.employee_id:
+   linked=db.get(Employee,u.employee_id)
+   if not linked or linked.status!='active':raise HTTPException(401,'用户名或密码错误')
   token,csrf=secrets.token_urlsafe(32),secrets.token_urlsafe(32);exp=now()+timedelta(hours=12);db.add(Sess(token=digest(token),user_id=u.id,csrf=digest(csrf),expires=exp));db.commit();res.set_cookie('tz_session',token,max_age=43200,httponly=True,secure=secure,samesite='strict',path=API);res.set_cookie('tz_csrf',csrf,max_age=43200,httponly=False,secure=secure,samesite='strict',path=API);res.headers['Cache-Control']='no-store';return {'id':u.id,'username':u.username,'role':u.role,'employeeId':u.employee_id,'csrfToken':csrf}
  @app.get(f'{API}/auth/me')
  def me(req:Request,res:Response,u:User=Depends(current),db:Session=Depends(dbdep)):
@@ -132,7 +120,9 @@ def create_app(database_url=None,cookie_secure=None):
  def add_user(data:UserIn,actor:User=Depends(hr),db:Session=Depends(dbdep)):
   if data.role not in ROLES:raise HTTPException(422,'无效角色')
   if actor.role!='admin' and data.role in {'admin','hr','knowledge_reviewer'}:raise HTTPException(403,'只有管理员可分配此角色')
-  if data.employee_id and not db.get(Employee,data.employee_id):raise HTTPException(404,'员工不存在')
+  if data.employee_id:
+   linked=db.get(Employee,data.employee_id)
+   if not linked or linked.status!='active':raise HTTPException(422,'只能为在职员工创建关联账号')
   u=User(username=data.username,password_hash=hash_password(data.password),role=data.role,employee_id=data.employee_id);db.add(u)
   try:db.flush();audit(db,actor,'user.created','user',u.id);db.commit()
   except Exception as exc:db.rollback();raise HTTPException(409,'用户名或员工账号已存在') from exc
@@ -162,7 +152,7 @@ def create_app(database_url=None,cookie_secure=None):
  def create_hire(data:HireIn,actor:User=Depends(hr),db:Session=Depends(dbdep)):
   d,p=db.get(Dept,data.department_id),db.get(Position,data.position_id)
   if not d or not d.active or not p or not p.active or p.department_id!=d.id:raise HTTPException(422,'部门与岗位无效或不匹配')
-  if data.start_date>date.today():raise HTTPException(422,'当前版本不支持未来生效日期；请在生效日再提交')
+  if data.start_date>datetime.now(timezone(timedelta(hours=8))).date():raise HTTPException(422,'入职日期不能晚于公司当前日期')
   if db.scalar(select(Employee).where(Employee.number==data.employee_number)):raise HTTPException(409,'工号已存在')
   x=Hire(number=data.employee_number,name=data.display_name,department_id=d.id,position_id=p.id,start_date=data.start_date,created_by=actor.id);db.add(x);db.flush();audit(db,actor,'onboarding.submitted','onboarding',x.id);db.commit();return {'id':x.id,'status':x.status}
  @app.get(f'{API}/onboarding-requests')
@@ -185,6 +175,8 @@ def create_app(database_url=None,cookie_secure=None):
   if x.status!='submitted':raise HTTPException(409,'当前申请状态不可审批')
   if x.created_by==actor.id:raise HTTPException(422,'申请人不能审批自己的申请')
   if data.action not in {'approve','reject'}:raise HTTPException(422,'action 仅支持 approve 或 reject')
+  claimed=db.execute(update(Hire).where(Hire.id==x.id,Hire.status=='submitted').values(status='processing'),execution_options={'synchronize_session':False})
+  if claimed.rowcount!=1:raise HTTPException(409,'申请已由其他人处理，请刷新')
   if data.action=='approve':
    d,p=db.get(Dept,x.department_id),db.get(Position,x.position_id)
    if not d or not d.active or not p or not p.active or p.department_id!=d.id:raise HTTPException(409,'部门或岗位不可用')
@@ -194,6 +186,7 @@ def create_app(database_url=None,cookie_secure=None):
     if 'employee' not in s.read_roles:continue
     if s.department_ids and d.id not in s.department_ids:continue
     for doc in db.scalars(select(Doc).where(Doc.space_id==s.id,Doc.version>0)).all():
+     if knowledge_extra.is_archived(db,doc):continue
      v=db.scalar(select(Version).where(Version.document_id==doc.id,Version.number==doc.version))
      if v and v.required:db.add(Assignment(employee_id=e.id,document_id=doc.id,version_id=v.id))
   x.status='approved' if data.action=='approve' else 'rejected';x.decided_by=actor.id;x.comment=data.comment;x.decided_at=now();audit(db,actor,'onboarding.'+x.status,'onboarding',x.id,{'employeeId':x.employee_id});db.commit();return {'id':x.id,'status':x.status,'employeeId':x.employee_id}
@@ -230,20 +223,29 @@ def create_app(database_url=None,cookie_secure=None):
  def edit_doc(document_id:str,data:DocPatch,actor:User=Depends(current),db:Session=Depends(dbdep)):
   d=db.get(Doc,document_id);s=db.get(Space,d.space_id) if d else None
   if not d or not s or actor.role not in s.editor_roles or not can_read(actor,employee_of(db,actor),s):raise HTTPException(404,'文档不存在或不可编辑')
-  vals=data.model_dump(exclude_unset=True)
+  knowledge_extra.ensure_writable(db,d)
+  vals=data.model_dump(exclude_unset=True,exclude={'expected_revision'})
   if not vals:raise HTTPException(422,'至少提供一个待更新字段')
-  for k,v in vals.items():setattr(d,{'requires_acknowledgement':'required'}.get(k,k),v)
-  d.revision+=1
-  d.status='draft'
+  if any(v is None for v in vals.values()) or any(not v.strip() for v in vals.values() if isinstance(v,str)):raise HTTPException(422,'更新字段不能是空值')
+  revision=data.expected_revision if data.expected_revision is not None else d.revision
+  changes={{'requires_acknowledgement':'required'}.get(k,k):v for k,v in vals.items()}
+  changes.update(revision=revision+1,status='draft')
+  changed=db.execute(update(Doc).where(Doc.id==d.id,Doc.revision==revision).values(**changes),execution_options={'synchronize_session':False})
+  if changed.rowcount!=1:raise HTTPException(409,'文档已被其他人修改，请刷新后重试')
+  db.refresh(d)
   audit(db,actor,'document.updated','document',d.id);db.commit();return {'id':d.id,'status':d.status,'version':d.version}
  @app.post(f'{API}/knowledge/documents/{{document_id}}/publish')
  def publish(document_id:str,actor:User=Depends(current),db:Session=Depends(dbdep)):
   d=db.get(Doc,document_id);s=db.get(Space,d.space_id) if d else None
   if not d or not s or actor.role not in s.reviewer_roles or not can_read(actor,employee_of(db,actor),s):raise HTTPException(404,'文档不存在或不可发布')
+  knowledge_extra.ensure_writable(db,d)
   if d.status!='in_review':raise HTTPException(409,'文档须先提交审核')
   if not d.title.strip() or not d.markdown.strip():raise HTTPException(422,'标题和正文不能为空')
   if d.revision<=d.published_revision:raise HTTPException(409,'内容没有新修改')
+  claimed=db.execute(update(Doc).where(Doc.id==d.id,Doc.status=='in_review',Doc.revision==d.revision,Doc.version==d.version).values(status='publishing'),execution_options={'synchronize_session':False})
+  if claimed.rowcount!=1:raise HTTPException(409,'文档状态已变化，请刷新后重新审核')
   v=Version(document_id=d.id,number=d.version+1,title=d.title,markdown=d.markdown,required=d.required,published_by=actor.id);db.add(v);db.flush();d.version=v.number;d.published_revision=d.revision;d.status='published'
+  knowledge_extra.publish_snapshot(db,d,v)
   for old in db.scalars(select(Assignment).where(Assignment.document_id==d.id,Assignment.status=='pending')).all():old.status='superseded'
   if v.required and 'employee' in s.read_roles:
    q=select(Employee).where(Employee.status=='active')
@@ -254,8 +256,12 @@ def create_app(database_url=None,cookie_secure=None):
  def submit_review(document_id:str,actor:User=Depends(current),db:Session=Depends(dbdep)):
   d=db.get(Doc,document_id);s=db.get(Space,d.space_id) if d else None
   if not d or not s or actor.role not in s.editor_roles or not can_read(actor,employee_of(db,actor),s):raise HTTPException(404,'文档不存在或不可编辑')
+  knowledge_extra.ensure_writable(db,d)
   if d.revision<=d.published_revision:raise HTTPException(409,'文档没有待审核的修改')
-  d.status='in_review';audit(db,actor,'document.submitted_for_review','document',d.id,{'revision':d.revision});db.commit();return {'id':d.id,'status':d.status}
+  if d.status!='draft':raise HTTPException(409,'文档当前状态不可提交审核')
+  changed=db.execute(update(Doc).where(Doc.id==d.id,Doc.status=='draft',Doc.revision==d.revision).values(status='in_review'),execution_options={'synchronize_session':False})
+  if changed.rowcount!=1:raise HTTPException(409,'文档已变化，请刷新后重试')
+  db.refresh(d);audit(db,actor,'document.submitted_for_review','document',d.id,{'revision':d.revision});db.commit();return {'id':d.id,'status':d.status}
  @app.get(f'{API}/knowledge/documents')
  def docs(space_id:str|None=None,spaceId:str|None=None,u:User=Depends(current),db:Session=Depends(dbdep)):
   if not (space_id or spaceId) or (space_id and spaceId and space_id!=spaceId):raise HTTPException(422,'请提供一致的知识空间 ID')
@@ -281,17 +287,19 @@ def create_app(database_url=None,cookie_secure=None):
   rows=db.execute(select(Assignment,Doc,Version).join(Doc,Assignment.document_id==Doc.id).join(Version,Assignment.version_id==Version.id).where(Assignment.employee_id==e.id)).all();out=[]
   for a,d,v in rows:
    s=db.get(Space,d.space_id)
-   if s and can_read(u,e,s):out.append({'id':a.id,'documentId':d.id,'title':v.title,'version':v.number,'versionId':v.id,'status':a.status,'currentVersion':d.version,'requiresRelearning':d.version>v.number})
+   if s and not knowledge_extra.is_archived(db,d) and knowledge_extra.document_allowed(db,d,u,e,s):out.append({'id':a.id,'documentId':d.id,'title':v.title,'version':v.number,'versionId':v.id,'status':a.status,'currentVersion':d.version,'requiresRelearning':d.version>v.number})
   return {'items':out}
  @app.post(f'{API}/me/learning-assignments/{{assignment_id}}/acknowledgements',status_code=201)
  def acknowledge(assignment_id:str,u:User=Depends(current),db:Session=Depends(dbdep)):
   e=employee_of(db,u);a=db.get(Assignment,assignment_id)
   if not e or not a or a.employee_id!=e.id:raise HTTPException(404,'学习任务不存在')
   d,v=db.get(Doc,a.document_id),db.get(Version,a.version_id);s=db.get(Space,d.space_id) if d else None
-  if not d or not v or not s or not can_read(u,e,s):raise HTTPException(404,'学习任务不存在')
+  if not d or not v or not s or knowledge_extra.is_archived(db,d) or not knowledge_extra.document_allowed(db,d,u,e,s):raise HTTPException(404,'学习任务不存在')
   if a.status!='pending':raise HTTPException(409,'该学习任务已完成')
   if v.number!=d.version:raise HTTPException(409,'文档已更新，请完成最新版本学习')
-  a.status='completed';a.completed_at=now();db.add(Ack(assignment_id=a.id,employee_id=e.id,document_id=d.id,version_id=v.id));audit(db,u,'learning.acknowledged','document',d.id,{'version':v.number});db.commit();return {'assignmentId':a.id,'status':a.status,'versionId':v.id}
+  changed=db.execute(update(Assignment).where(Assignment.id==a.id,Assignment.status=='pending').values(status='completed',completed_at=now()),execution_options={'synchronize_session':False})
+  if changed.rowcount!=1:raise HTTPException(409,'该学习任务已由其他会话处理')
+  db.refresh(a);db.add(Ack(assignment_id=a.id,employee_id=e.id,document_id=d.id,version_id=v.id));audit(db,u,'learning.acknowledged','document',d.id,{'version':v.number});db.commit();return {'assignmentId':a.id,'status':a.status,'versionId':v.id}
  @app.get(f'{API}/employees/{{employee_id}}/learning-records')
  def records(employee_id:str,u:User=Depends(current),db:Session=Depends(dbdep)):
   e=db.get(Employee,employee_id)
@@ -300,6 +308,10 @@ def create_app(database_url=None,cookie_secure=None):
  @app.get(f'{API}/admin/audit-events')
  def audit_events(actor:User=Depends(hr),db:Session=Depends(dbdep)):
   rows=db.scalars(select(Audit).order_by(Audit.at.desc()).limit(200)).all();return {'items':[{'id':a.id,'actorId':a.actor_id,'action':a.action,'resourceType':a.kind,'resourceId':a.resource_id,'details':a.details,'createdAt':a.at.isoformat()+'Z'} for a in rows]}
+ context=SimpleNamespace(dbdep=dbdep,current=current,hr=hr,employee_of=employee_of,employee_view=employee_view,hire_view=hire_view,audit=audit,can_read=can_read,now=now,uid=uid,hash_password=hash_password,verify_password=verify_password,factory=factory,engine=engine,ROLES=ROLES,HR=HR,emp_json=emp_json)
+ knowledge_extra.register(app,context)
+ operations.register(app,context)
+ lifecycle.register(app,context)
  frontend_directory=FRONTEND_DIRECTORY
  @app.get('/',include_in_schema=False)
  def frontend_index():

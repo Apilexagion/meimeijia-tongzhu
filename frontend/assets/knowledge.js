@@ -1,5 +1,6 @@
 import { api } from './api.js';
 import { badge, bindForm, button, e, empty, formError, heading, markdown, roles, toast } from './ui.js';
+import { bindDocumentExtras, bindSearch, bindSpaceTools, documentExtras, renderSearch, searchPanel, spaceTools } from './knowledge-extra.js';
 
 const roleOptions = Object.entries(roles);
 const stateNames = { draft: '草稿', in_review: '待审核', published: '已发布' };
@@ -31,6 +32,7 @@ function bindPreview(root) {
   source.addEventListener('input', () => { if (!preview.hidden) draw(); });
 }
 function statusAction(doc, spaceId) {
+  if (doc.archived) return '<span class="badge neutral">已归档</span>';
   if (doc.canPublish) return button('publish-document', '发布版本', 'btn btn-small btn-primary', `data-doc-id="${e(doc.id)}" data-space-id="${e(spaceId)}"`);
   if (doc.canSubmit) return button('submit-document', '提交审核', 'btn btn-small', `data-doc-id="${e(doc.id)}" data-space-id="${e(spaceId)}"`);
   return '';
@@ -52,12 +54,14 @@ async function renderSpaceList(ctx, parts) {
   const actions = canCreate ? `<button class="btn btn-primary" type="button" data-action="new-space">新建知识空间</button>` : '';
   const rows = spaces.map(space => `<tr><td><a href="#${base}/${e(encodeURIComponent(space.id))}">${e(space.name)}</a></td><td>${e(space.description || '未填写')}</td><td>${space.departmentIds?.length ? e(space.departmentIds.length) + ' 个部门' : '全部部门'}</td><td><div class="inline">${space.canEdit ? '<span class="badge neutral">可编辑</span>' : ''}${space.canPublish ? '<span class="badge info">可审核发布</span>' : ''}<a class="btn btn-small" href="#${base}/${e(encodeURIComponent(space.id))}">打开</a></div></td></tr>`).join('');
   ctx.show(`${heading('知识中心', '按授权范围浏览制度与岗位知识。', actions, '内容管理')}<section class="card"><div class="card-header"><h2>知识空间</h2><span class="muted small">${spaces.length} 个可访问空间</span></div>${spaces.length ? `<div class="table-wrap"><table><thead><tr><th>空间</th><th>说明</th><th>适用范围</th><th>我的权限</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty('当前没有可访问的知识空间', canCreate ? '创建空间并设置阅读、编辑和审核角色后，可开始整理知识。' : '管理员或知识管理员可为你的角色和部门授权知识空间。')}</section>`);
+  ctx.page.insertAdjacentHTML('beforeend', searchPanel());
+  bindSearch(ctx);
   ctx.page.querySelector('[data-action=new-space]')?.addEventListener('click', () => ctx.go('knowledge/new-space'));
 }
 
 async function renderSpace(ctx, parts) {
   const spaceId = parts[1];
-  const [spacesResult, docsResult] = await Promise.all([api('/knowledge/spaces'), api(`/knowledge/documents?space_id=${encodeURIComponent(spaceId)}`)]);
+  const [spacesResult, docsResult, foldersResult] = await Promise.all([api('/knowledge/spaces'), api(`/knowledge/documents?space_id=${encodeURIComponent(spaceId)}`), api(`/knowledge/spaces/${encodeURIComponent(spaceId)}/folders`)]);
   if (!active(ctx)) return;
   const space = (spacesResult.items || []).find(item => item.id === spaceId);
   if (!space) {
@@ -69,6 +73,8 @@ async function renderSpace(ctx, parts) {
   const rows = docs.map(doc => documentRow(doc, space)).join('');
   ctx.show(`${heading(space.name, space.description || '空间文档与发布状态。', actions, '知识空间')}<section class="card"><div class="card-header"><h2>文档</h2><span class="muted small">${docs.length} 篇可见文档</span></div>${docs.length ? `<div class="table-wrap"><table><thead><tr><th>文档</th><th>状态</th><th>版本</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty('空间中还没有可见文档', space.canEdit ? '新建一篇草稿开始整理知识。' : '发布内容后会显示在这里。', space.canEdit ? `<a class="btn btn-primary" href="#knowledge/new?spaceId=${e(encodeURIComponent(space.id))}">新建草稿</a>` : '')}</section>`);
   bindDocumentActions(ctx, space.id);
+  ctx.page.insertAdjacentHTML('beforeend', spaceTools(space, foldersResult.items || []));
+  bindSpaceTools(ctx, space, foldersResult.items || []);
 }
 
 async function renderNewDocument(ctx, parts) {
@@ -117,10 +123,12 @@ async function renderNewSpace(ctx) {
 
 async function renderDocument(ctx, parts) {
   const spaceId = parts[1], documentId = parts[2];
-  const publishedOnly = new URLSearchParams(window.location.hash.split('?')[1] || '').get('published') === 'true';
+  const params = new URLSearchParams(window.location.hash.split('?')[1] || '');
+  const historical = params.get('version');
+  const publishedOnly = params.get('published') === 'true' || Boolean(historical);
   const [spacesResult, doc] = await Promise.all([
     api('/knowledge/spaces'),
-    api(`/knowledge/documents/${encodeURIComponent(documentId)}${publishedOnly ? '?published=true' : ''}`),
+    api(`/knowledge/documents/${encodeURIComponent(documentId)}${historical ? '/versions/' + encodeURIComponent(historical) : publishedOnly ? '?published=true' : ''}`),
   ]);
   if (!active(ctx)) return;
   const space = (spacesResult.items || []).find(item => item.id === spaceId);
@@ -131,13 +139,15 @@ async function renderDocument(ctx, parts) {
   const version = doc.contentVersion ?? doc.currentVersion ?? doc.version ?? 0;
   const publishedLink = version && !publishedOnly ? `<a class="btn btn-small" href="#knowledge/${e(encodeURIComponent(spaceId))}/${e(encodeURIComponent(documentId))}?published=true">查看已发布 v${e(version)}</a>` : '';
   const actions = `${publishedLink}<a class="btn btn-small" href="#knowledge/${e(encodeURIComponent(spaceId))}">返回文档列表</a>`;
-  const isEditing = !publishedOnly && doc.canEdit;
+  const isEditing = !publishedOnly && doc.canEdit && !doc.archived;
   const contentMarkup = markdown(doc.markdown || '');
+  const extraMarkup = await documentExtras(ctx, doc, space, publishedOnly);
+  if (!active(ctx)) return;
   const versionLabel = publishedOnly || doc.status === 'published' ? `已发布版本 v${e(version)}` : version ? `待发布修改 · 最新发布 v${e(version)}` : '尚未发布';
   const meta = `<div class="inline">${statusChip(doc.status)}<span class="badge neutral">${versionLabel}</span>${doc.requiresAcknowledgement ? '<span class="badge info">需确认阅读</span>' : ''}</div>`;
   const editor = isEditing ? `<form id="edit-document-form"><div class="form-grid"><div class="field full"><label for="title">文档标题</label><input id="title" name="title" maxlength="200" value="${e(doc.title)}" required></div>${previewControls(doc.markdown || '')}<div class="field full"><label class="check-label"><input type="checkbox" name="requiresAcknowledgement" value="true" ${doc.requiresAcknowledgement ? 'checked' : ''}>要求员工确认阅读</label></div></div>${formError()}<div class="form-actions"><button class="btn" name="intent" value="save" type="submit">保存草稿</button>${doc.canSubmit ? '<button class="btn btn-primary" name="intent" value="submit" type="submit">保存并提交审核</button>' : ''}</div></form>` : '';
   const viewer = `<article class="markdown">${contentMarkup || '<p class="muted">文档正文为空。</p>'}</article>`;
-  const previewActions = !publishedOnly && doc.canPublish ? `<div class="form-actions"><p class="field-help" data-publish-hint aria-live="polite">发布将采用已保存并提交审核的内容。修改后请先保存并重新提交审核。</p><button class="btn btn-primary" type="button" data-action="publish-document" data-doc-id="${e(doc.id)}" data-space-id="${e(spaceId)}">审核并发布</button></div>` : '';
+  const previewActions = !publishedOnly && doc.canPublish && !doc.archived ? `<div class="form-actions"><p class="field-help" data-publish-hint aria-live="polite">发布将采用已保存并提交审核的内容。修改后请先保存并重新提交审核。</p><button class="btn btn-primary" type="button" data-action="publish-document" data-doc-id="${e(doc.id)}" data-space-id="${e(spaceId)}">审核并发布</button></div>` : '';
   ctx.show(`${heading(doc.title, space.name, actions, '知识文档')}<section class="card"><div class="card-header"><h2>文档内容</h2>${meta}</div><div class="card-body stack">${isEditing ? editor : viewer}${previewActions}</div></section>`);
   const form = ctx.page.querySelector('#edit-document-form');
   if (form) {
@@ -149,7 +159,7 @@ async function renderDocument(ctx, parts) {
       ctx.page.querySelector('[data-publish-hint]').textContent = '内容已修改，请先保存草稿并重新提交审核。';
     });
     bindForm(form, async (data, event) => {
-      await api(`/knowledge/documents/${encodeURIComponent(documentId)}`, { method: 'PATCH', body: { title: String(data.get('title') || '').trim(), markdown: String(data.get('markdown') || ''), requiresAcknowledgement: data.get('requiresAcknowledgement') === 'true' } });
+      await api(`/knowledge/documents/${encodeURIComponent(documentId)}`, { method: 'PATCH', body: { title: String(data.get('title') || '').trim(), markdown: String(data.get('markdown') || ''), requiresAcknowledgement: data.get('requiresAcknowledgement') === 'true', expectedRevision: doc.revision } });
       if (!active(ctx)) return;
       if (event.submitter?.value === 'submit') {
         await api(`/knowledge/documents/${encodeURIComponent(documentId)}/submit-review`, { method: 'POST', body: {} });
@@ -159,7 +169,9 @@ async function renderDocument(ctx, parts) {
       await ctx.refresh();
     });
   }
+  ctx.page.insertAdjacentHTML('beforeend', extraMarkup);
   bindDocumentActions(ctx, spaceId);
+  bindDocumentExtras(ctx, doc, space, publishedOnly);
 }
 
 function bindDocumentActions(ctx, spaceId) {
@@ -187,6 +199,7 @@ export async function renderKnowledge(ctx, parts) {
   try {
     if (!active(ctx)) return true;
     if (parts.length === 1) await renderSpaceList(ctx);
+    else if (parts[1] === 'search') await renderSearch(ctx);
     else if (parts[1] === 'new-space') await renderNewSpace(ctx);
     else if (parts[1] === 'new') await renderNewDocument(ctx);
     else if (parts.length >= 3) await renderDocument(ctx, parts);

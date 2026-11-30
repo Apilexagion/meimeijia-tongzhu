@@ -2,9 +2,11 @@ import { api, setSession } from './api.js';
 import { e, roles, badge, link, button, heading, empty, dateTime, formError, bindForm, toast, markdown } from './ui.js';
 import { renderHR, createAccount } from './hr.js';
 import { renderKnowledge } from './knowledge.js';
+import { renderLifecycle } from './lifecycle.js';
+import { renderOperations } from './operations.js';
 
 const root = document.querySelector('#app');
-const names = { home: '我的工作台', onboarding: '入职审批', employees: '员工档案', organization: '组织与岗位', knowledge: '知识中心', learning: '我的学习' };
+const names = { home: '我的工作台', onboarding: '入职审批', employees: '员工档案', organization: '组织与岗位', knowledge: '知识中心', learning: '我的学习', personnel: '人事变更', approvals: '审批待办', accounts: '账号管理', settings: '个人设置', contracts: '合同台账', 'data-tools': '数据工具', audit: '审计记录' };
 let user = null, generation = 0, routeContext = null;
 const themeKey = 'tongzhu-theme';
 
@@ -32,7 +34,7 @@ function loginView(message = '') {
 }
 
 function navItem(path, label, ico, current) {
-  const active = path === current || (path === 'knowledge' && current.startsWith('knowledge')) || (path === 'learning' && current.startsWith('learning')) || (path === 'onboarding' && current.startsWith('onboarding')) || (path === 'employees' && current.startsWith('employees'));
+  const active = path === current.split('/')[0];
   return '<a class="nav-link" href="#' + path + '" ' + (active ? 'aria-current="page"' : '') + '><span>' + e(label) + '</span></a>';
 }
 
@@ -42,12 +44,22 @@ function shell(route) {
   if (hr) {
     items.push('<span class="nav-group-label">人事中心</span>');
     items.push(navItem('onboarding', names.onboarding, 'inbox', route));
+    items.push(navItem('approvals', names.approvals, 'inbox', route));
+    items.push(navItem('personnel', names.personnel, 'people', route));
     items.push(navItem('employees', names.employees, 'people', route));
     items.push(navItem('organization', names.organization, 'org', route));
+    items.push(navItem('contracts', names.contracts, 'file', route));
   }
   items.push('<span class="nav-group-label">知识与学习</span>');
   items.push(navItem('knowledge', names.knowledge, 'book', route));
   if (user.employeeId) items.push(navItem('learning', names.learning, 'learn', route));
+  if (hr) {
+    items.push('<span class="nav-group-label">管理工具</span>');
+    items.push(navItem('accounts', names.accounts, 'people', route));
+    items.push(navItem('data-tools', names['data-tools'], 'file', route));
+    items.push(navItem('audit', names.audit, 'file', route));
+  }
+  items.push(navItem('settings', names.settings, 'settings', route));
   const routeRoot = route.split('/')[0], pageTitle = names[routeRoot] || (routeRoot === 'knowledge' ? names.knowledge : names.home);
   root.innerHTML = '<div class="app-shell"><button class="nav-backdrop" data-action="menu-close" tabindex="-1" aria-label="关闭导航"></button><aside class="sidebar" id="app-sidebar"><a class="brand" href="#home"><span class="brand-mark" aria-hidden="true">美</span><span>美美佳<span class="brand-sub">同筑 · 内部工作台</span></span></a><nav aria-label="主导航">' + items.join('') + '</nav><div class="sidebar-foot"><span>' + e(user.username) + '</span><span>' + e(roles[user.role] || user.role) + '</span></div></aside><div class="app-main"><header class="topbar"><div class="topbar-title"><button class="btn btn-small mobile-menu" data-action="menu-open" aria-label="打开导航" aria-expanded="false" aria-controls="app-sidebar">菜单</button><span>' + e(pageTitle) + '</span></div><div class="topbar-actions"><span class="muted">' + e(roles[user.role] || user.role) + '</span><button type="button" class="btn btn-small" data-theme-toggle>深色主题</button>' + (user.role === 'admin' || user.role === 'hr' ? '<button type="button" class="btn btn-small" data-action="new-account">创建账号</button>' : '') + '<button type="button" class="btn btn-small" data-action="logout">退出</button></div></header><main class="page" id="page" tabindex="-1"></main></div></div>';
   setTheme(document.body.dataset.theme || localStorage.getItem(themeKey) || 'light');
@@ -73,17 +85,17 @@ async function home(ctx) {
   const isHr = ['admin', 'hr'].includes(user.role);
   let assignments = [], requests = [], failures = [];
   if (user.employeeId) { try { assignments = (await api('/me/learning-assignments')).items; } catch (error) { failures.push(error.message); } }
-  if (isHr) { try { requests = (await api('/onboarding-requests?status=submitted')).items; } catch (error) { failures.push(error.message); } }
+  if (isHr) { try { requests = (await api('/approvals/tasks?status=submitted')).items; } catch (error) { failures.push(error.message); } }
   if (!ctx.active()) return;
   const pending = assignments.filter(x => x.status === 'pending');
   const pendingRequests = requests.filter(x => x.canDecide);
   const shortcuts = [];
-  if (isHr) shortcuts.push(link('onboarding/new', '新建入职申请', 'btn btn-primary'), link('organization', '组织与岗位', 'btn'));
+  if (isHr) shortcuts.push(link('onboarding/new', '新建入职申请', 'btn btn-primary'), link('approvals', '审批与生效待办', 'btn'), link('contracts', '合同到期提醒', 'btn'));
   shortcuts.push(link('knowledge', '浏览知识中心', 'btn'));
   ctx.show(heading('我的工作台', user.employee?.displayName ? user.employee.displayName + '，以下是当前需要处理的事项。' : '查看与你当前账号相关的审批和学习任务。', '', '工作台') +
     (failures.length ? '<div class="alert error" role="alert">' + failures.map(e).join(' ') + '</div>' : '') +
     '<div class="metric-grid"><section class="metric"><span>我的学习待办</span><strong>' + pending.length + '</strong></section>' + (isHr ? '<section class="metric"><span>待我处理的申请</span><strong>' + pendingRequests.length + '</strong></section>' : '') + '<section class="metric"><span>当前身份</span><strong class="metric-label">' + e(roles[user.role] || user.role) + '</strong></section></div>' +
-    '<div class="split-layout"><section class="card"><div class="card-header"><h2>待办事项</h2></div><div class="card-body stack">' + (pendingRequests.slice(0, 5).map(x => '<div class="task-row"><div class="task-main"><strong>' + e(x.displayName) + ' · ' + e(x.employeeNumber) + '</strong><span class="muted">' + e(x.departmentName) + ' · ' + e(x.positionName) + '</span></div><a class="btn btn-small" href="#onboarding/' + e(x.id) + '">查看审批</a></div>').join('') + pending.slice(0, 5).map(rowTask).join('') + (!pendingRequests.length && !pending.length ? empty('目前没有待办', '新任务会显示在这里。') : '')) + '</div></section><section class="card"><div class="card-header"><h2>常用入口</h2></div><div class="card-body stack">' + shortcuts.join('') + '</div></section></div>' +
+    '<div class="split-layout"><section class="card"><div class="card-header"><h2>待办事项</h2></div><div class="card-body stack">' + (pendingRequests.slice(0, 5).map(x => '<div class="task-row"><div class="task-main"><strong>' + e(x.displayName) + ' · ' + e(x.employeeNumber) + '</strong><span class="muted">' + e(({onboarding:'入职',probation:'转正',transfer:'异动',departure:'离职'})[x.type] || '人事') + ' · ' + e(x.departmentName || '') + '</span></div><a class="btn btn-small" href="#approvals/' + e(x.kind) + '/' + e(x.id) + '">查看审批</a></div>').join('') + pending.slice(0, 5).map(rowTask).join('') + (!pendingRequests.length && !pending.length ? empty('目前没有待办', '新任务会显示在这里。') : '')) + '</div></section><section class="card"><div class="card-header"><h2>常用入口</h2></div><div class="card-body stack">' + shortcuts.join('') + '</div></section></div>' +
     '<section class="card"><div class="card-header"><h2>我的学习记录</h2><span class="muted">' + assignments.length + ' 条</span></div><div class="card-body stack">' + (assignments.length ? assignments.map(rowTask).join('') : empty('暂无学习任务', user.employeeId ? '收到必读任务后会显示在这里。' : '当前账号尚未关联员工档案。')) + '</div></section>');
 }
 
@@ -92,7 +104,7 @@ async function learning(ctx, parts) {
   if (!parts[1]) {
     const assignments = (await api('/me/learning-assignments')).items;
     if (!ctx.active()) return;
-    const groups = [['待学习', assignments.filter(x => x.status === 'pending')], ['已确认', assignments.filter(x => x.status === 'completed')], ['历史版本', assignments.filter(x => x.status === 'superseded')]];
+    const groups = [['待学习', assignments.filter(x => x.status === 'pending')], ['已确认', assignments.filter(x => x.status === 'completed')], ['历史版本', assignments.filter(x => x.status === 'superseded')], ['已取消', assignments.filter(x => x.status === 'cancelled')]];
     ctx.show(heading('我的学习', '阅读并确认当前要求的知识版本；新版会产生独立任务，历史确认仍保留。', '', '知识中心') + groups.map(([title, items]) => '<section class="card"><div class="card-header"><h2>' + title + '</h2><span class="muted">' + items.length + ' 条</span></div><div class="card-body stack">' + (items.length ? items.map(rowTask).join('') : '<p class="muted">暂无记录</p>') + '</div></section>').join(''));
     return;
   }
@@ -121,6 +133,8 @@ async function render() {
     const parts = route.split('/').map(decodeURIComponent);
     if (parts[0] === 'home' || !parts[0]) await home(ctx);
     else if (parts[0] === 'learning') await learning(ctx, parts);
+    else if (['personnel','approvals','accounts','settings'].includes(parts[0])) await renderLifecycle(ctx, parts);
+    else if (['contracts','data-tools','audit'].includes(parts[0])) await renderOperations(ctx, parts);
     else if (['admin', 'hr'].includes(user.role) && ['onboarding', 'employees', 'organization'].includes(parts[0])) {
       const handled = await renderHR(ctx, parts); if (!handled && ctx.active()) ctx.show(heading('页面不存在', '请使用左侧导航进入业务页面。', link('home', '返回工作台')));
     } else if (parts[0] === 'knowledge') {

@@ -1,0 +1,23 @@
+name: Checks
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    env:
+      TONGZHU_DATABASE_URL: 'sqlite:///:memory:'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.lock.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r backend/requirements.lock.txt
+      - run: python -m pip check
+      - run: python -B -m unittest discover -s tests -v
+        working-directory: backend
+      - run: node frontend/tests/security.mjs

@@ -82,10 +82,13 @@ try{
    globalThis.document={querySelector(selector){assert.equal(selector,'#toast');return{set textContent(value){notifications.push(value);},classList:{add(){},remove(){}}};}};
    const ctx={user:{role:'admin'},active:()=>alive,show(){},go:target=>navigation.push(target),refresh:async()=>{refreshes++;},
     page:{querySelector:selector=>selector===`#${kind==='document'?'document-form':kind==='space'?'space-form':'edit-document-form'}`?form:null,querySelectorAll:()=>[]}};
+   ctx.page.insertAdjacentHTML=()=>{};
    const network=deferredWrites(endpoint=>{
     if(endpoint==='/knowledge/spaces')return{items:[space]};
     if(endpoint==='/departments')return{items:[]};
     if(endpoint==='/knowledge/documents/document')return draft;
+    if(endpoint==='/knowledge/documents/document/metadata')return{tags:[],events:[],archived:false};
+    if(['/knowledge/documents/document/versions','/knowledge/documents/document/attachments','/knowledge/spaces/space/folders'].includes(endpoint))return{items:[]};
     throw new Error(`unexpected read ${endpoint}`);
    });
    const parts=kind==='document'?['knowledge','new']:kind==='space'?['knowledge','new-space']:['knowledge','space','document'];

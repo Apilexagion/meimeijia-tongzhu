@@ -74,6 +74,10 @@ async function noError(){ok('无未处理浏览器异常',qa.errors.length===0);
   const records=(await browserApi('/employees/'+employeeId+'/learning-records')).data.items;ok('v1和v2均有独立确认记录',records.length===2&&records.map(x=>x.version).sort().join(',')==='1,2'&&records.every(x=>x.title&&x.acknowledgedAt));
   await capture('learning-history');
   await login('qa_hr');await open('employees/'+employeeId,'员工档案');await visibleText('入职指引 v2');ok('HR可追溯两版标题与确认时间');await capture('employee-records');
+  if(process.env.QA_EXTENSION){
+   const extensions=process.env.QA_EXTENSION.split(',').filter(Boolean);
+   for(const extension of extensions) await require(path.resolve(__dirname,extension))({qa,base,out,mobile,password,ok,open,login,clickText,visibleText,browserApi,capture,ids:{requestId,employeeId,spaceId,documentId}});
+  }
   await noError();
   const result={date:'2026-11-30',base,database:'sqlite:///:memory:',viewport:mobile?{width:390,height:844,touch:true}:{width:1440,height:1000},checks,browserExceptions:qa.errors,networkFailures:qa.failedRequests,captures,ids:{requestId,employeeId,spaceId,documentId}};fs.writeFileSync(path.join(out,'e2e-results.json'),JSON.stringify(result,null,2));
  }catch(error){fs.writeFileSync(path.join(out,'e2e-failure.json'),JSON.stringify({error:error.stack,checks,location:await qa.eval('location.href'),text:await qa.eval('document.body.innerText'),browserExceptions:qa.errors,networkFailures:qa.failedRequests},null,2));await qa.screenshot(path.join(out,'e2e-failure.png'));throw error;}

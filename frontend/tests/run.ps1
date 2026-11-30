@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
-    [switch]$Mobile
+    [switch]$Mobile,
+    [switch]$Mvp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,9 +20,10 @@ $serverStdout = Join-Path $OutputDirectory 'server.stdout.log'
 $serverStderr = Join-Path $OutputDirectory 'server.stderr.log'
 $server = $null
 $savedEnvironment = @{}
-foreach ($name in @('QA_BASE_URL','QA_OUTPUT_DIR','QA_MOBILE','PYTHONDONTWRITEBYTECODE')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+foreach ($name in @('QA_BASE_URL','QA_OUTPUT_DIR','QA_MOBILE','QA_EXTENSION','PYTHONDONTWRITEBYTECODE')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
     $env:PYTHONDONTWRITEBYTECODE = '1'
+    if ($Mvp) { $env:QA_EXTENSION = './mvp-knowledge.cjs,./mvp-operations.cjs,./mvp-lifecycle.cjs' }
     $server = Start-Process -FilePath $python -ArgumentList @('-B', ('"' + $serverScript + '"')) -WorkingDirectory $repo -WindowStyle Hidden -RedirectStandardOutput $serverStdout -RedirectStandardError $serverStderr -PassThru
     $metadata = $null
     for ($i = 0; $i -lt 120 -and -not $metadata; $i++) {

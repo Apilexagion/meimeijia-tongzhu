@@ -61,17 +61,21 @@ async function employees(ctx,parts) {
   try {
     const id=parts[1];
     if(id) {
-      const result=await Promise.all([api('/employees/'+encodeURIComponent(id)),api('/employees/'+encodeURIComponent(id)+'/learning-records')]);if(!active(ctx))return;
+      const result=await Promise.all([api('/employees/'+encodeURIComponent(id)),api('/employees/'+encodeURIComponent(id)+'/learning-records'),api('/employees/'+encodeURIComponent(id)+'/employment-history')]);if(!active(ctx))return;
       const employee=result[0],records=result[1];
-      const action=employee.accountLinked?'<span class="muted">账号已关联</span>':button('create-account','创建关联账号','btn btn-primary');
+      const accountAction=employee.accountLinked?'<span class="muted">账号已关联</span>':employee.employmentStatus==='active'?button('create-account','创建关联账号','btn btn-primary'):'';
+      const action=accountAction+(employee.employmentStatus==='active'?['probation','transfer','departure'].map(type=>link('personnel/new?employeeId='+encodeURIComponent(id)+'&type='+type,({probation:'发起转正',transfer:'发起异动',departure:'发起离职'})[type])).join(''):'');
       const info=[['姓名',e(employee.displayName)],['工号',e(employee.employeeNumber)],['部门',person(employee.departmentName)],['岗位',person(employee.positionName)],['状态',badge(employee.employmentStatus)],['入职日期',e(employee.startDate)],['登录账号',person(employee.username)]];
       const rows=records.items.length?records.items.map(row=>'<tr>'+cells([e(row.title||row.documentId),e(String(row.version)),e(dateTime(row.acknowledgedAt))])+'</tr>').join(''):'<tr><td colspan="3">'+empty('暂无阅读确认记录')+'</td></tr>';
-      const statusLabel=employee.employmentStatus==='active'?'在职':employee.employmentStatus;
+      const statusLabel=employee.employmentStatus==='active'?'在职':'已离职';
       ctx.show(heading('员工档案',employee.employeeNumber+' · '+statusLabel,link('/employees','返回员工列表')+action)+'<section class="card"><div class="card-header"><h2>基本信息</h2></div><div class="card-body">'+descriptionList(info)+'</div></section><section class="card"><div class="card-header"><h2>知识阅读记录</h2></div><div class="table-wrap"><table><thead><tr><th scope="col">文档</th><th scope="col">版本</th><th scope="col">确认时间</th></tr></thead><tbody>'+rows+'</tbody></table></div></section>');
+      const history=result[2];
+      const historyRows=history.items.map(item=>'<li><p><strong>'+e(({onboarding:'入职基线',probation:'转正',transfer:'部门 / 岗位异动',departure:'离职'})[item.type]||item.type)+'</strong> · '+e(item.effectiveDate)+'</p><p>'+e(item.after.departmentName||'—')+' / '+e(item.after.positionName||'—')+' · '+e(item.after.employmentStatus==='active'?'在职':'已离职')+(item.after.probationStatus==='regular'?' · 已转正':'')+'</p><p class="muted small">'+(item.appliedAt?'处理于 '+e(dateTime(item.appliedAt)):'来源于已有档案，未补造审批时间')+(item.actorName?' · '+e(item.actorName):'')+'</p></li>').join('');
+      ctx.page.insertAdjacentHTML('beforeend','<section class="card"><div class="card-header"><h2>任职与异动历史</h2></div><div class="card-body"><ol class="timeline">'+historyRows+'</ol></div></section>');
       ctx.page.querySelector('[data-action="create-account"]')?.addEventListener('click',()=>createAccount(ctx,employee));return;
     }
     const result=await api('/employees');if(!active(ctx))return;
-    ctx.show(heading('员工档案','查看在职员工及账号关联情况。')+'<div id="list-region"></div>');
+    ctx.show(heading('员工档案','查看员工档案、在职状态与账号关联情况。')+'<div id="list-region"></div>');
     mountTable({title:'员工档案',columns:['员工','部门 / 岗位','入职日期','账号','状态','操作'],rows:result.items.map(item=>({...item,search:[item.employeeNumber,item.displayName,item.departmentName,item.positionName,item.username].join(' ')})),search:'姓名、工号、部门或账号',row:item=>cells(['<strong>'+e(item.displayName)+'</strong><div class="muted small">'+e(item.employeeNumber)+'</div>',e(item.departmentName||'—')+' / '+e(item.positionName||'—'),e(item.startDate),item.accountLinked?e(item.username):badge('neutral','未关联'),badge(item.employmentStatus),link('/employees/'+item.id,'查看')])});
   } catch(error) {if(active(ctx))ctx.show(heading('员工档案','')+errorBlock(error));}
 }
